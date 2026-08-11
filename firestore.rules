@@ -1,0 +1,25 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Translations collection rules - allow open read/write for guest and signed-in users
+    match /translations/{translationId} {
+      allow read, write: if true;
+    }
+
+    // User profiles collection rules
+    match /users/{userId} {
+      allow read, write: if true;
+    }
+
+    // Default deny catch-all rule
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

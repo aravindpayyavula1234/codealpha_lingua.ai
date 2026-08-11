@@ -1,0 +1,43 @@
+{
+  "entities": {
+    "Translation": {
+      "title": "Translation",
+      "description": "Translation record with synonyms, antonyms, and language pair",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "sourceText": { "type": "string" },
+        "translatedText": { "type": "string" },
+        "sourceLang": { "type": "string" },
+        "targetLang": { "type": "string" },
+        "partOfSpeech": { "type": "string" },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["id", "sourceText", "translatedText", "sourceLang", "targetLang"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Registered user profile in Lingua AI",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "email": { "type": "string" },
+        "avatarUrl": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "email", "name"]
+    }
+  },
+  "firestore": {
+    "/translations/{translationId}": {
+      "schema": { "$ref": "#/entities/Translation" },
+      "description": "Collection storing translation history records and saved lexicon"
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "User profiles and configuration preferences"
+    }
+  }
+}

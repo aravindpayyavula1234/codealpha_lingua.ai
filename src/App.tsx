@@ -1,6 +1,5 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { 
-  Languages, 
   Volume2, 
   Copy, 
   Check, 
@@ -10,18 +9,26 @@ import {
   X, 
   Globe, 
   AlertCircle, 
-  Clock, 
   BookOpen, 
-  History
+  History,
+  BookMarked,
+  Tag,
+  Repeat,
+  User as UserIcon,
+  LogOut,
+  LogIn,
+  Database
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-
-// Pre-defined set of highly robust supported languages
-interface Language {
-  code: string;
-  name: string;
-  native: string;
-}
+import { SynonymAntonymItem, ExampleSentence, HistoryItem, Language, TranslationResponse, User } from './types';
+import LoginPage from './components/LoginPage';
+import { 
+  saveTranslationToFirestore, 
+  subscribeToTranslationHistory, 
+  clearUserHistoryInFirestore,
+  testFirestoreConnection,
+  saveUserProfileToFirestore
+} from './firebase';
 
 const LANGUAGES: Language[] = [
   { code: 'en', name: 'English', native: 'English' },
@@ -38,60 +45,50 @@ const LANGUAGES: Language[] = [
   { code: 'ru', name: 'Russian', native: 'Русский' },
 ];
 
-// Fun prompt chips in Spanish/English/French etc. to quickly try it out
 const QUICK_PHRASES: Record<string, string[]> = {
   en: [
-    "Hello, how are you today?",
-    "Thank you so much for your kind assistance!",
+    "happy",
+    "courageous",
     "Where is the nearest train station?",
-    "I would love to learn a new language.",
-    "Have a wonderful and blessed day!"
+    "beautiful",
+    "innovation"
   ],
   es: [
-    "Hola, ¿cómo estás hoy?",
-    "¡Muchas gracias por tu amable ayuda!",
+    "feliz",
+    "valiente",
     "¿Dónde está la estación de tren más cercana?",
-    "Me encantaría aprender un nuevo idioma.",
-    "¡Que tengas un día maravilloso y bendecido!"
+    "hermoso",
+    "innovación"
   ],
   fr: [
-    "Bonjour, comment allez-vous aujourd'hui ?",
-    "Merci beaucoup pour votre aimable aide !",
+    "heureux",
+    "courageux",
     "Où se trouve la gare la plus proche ?",
-    "J'aimerais beaucoup apprendre une nouvelle langue.",
-    "Passez une merveilleuse et sainte journée !"
+    "magnifique",
+    "innovation"
   ],
   de: [
-    "Hallo, wie geht es dir heute?",
-    "Vielen Dank für Ihre freundliche Unterstützung!",
+    "glücklich",
+    "mutig",
     "Wo ist der nächste Bahnhof?",
-    "Ich würde gerne eine neue Sprache lernen.",
-    "Einen wunderschönen und gesegneten Tag noch!"
+    "wunderschön",
+    "Innovation"
   ],
   it: [
-    "Ciao, come stai oggi?",
-    "Grazie mille per la tua gentile assistenza!",
+    "felice",
+    "coraggioso",
     "Dov'è la stazione ferroviaria più vicina?",
-    "Mi piacerebbe molto imparare una nuova lingua.",
-    "Buona giornata meravigliosa!"
+    "bellissimo",
+    "innovazione"
   ],
   ja: [
-    "こんにちは、今日の調子はいかがですか？",
-    "親切なサポートに本当に感謝します！",
+    "幸せ",
+    "勇敢な",
     "一番近い駅はどこですか？",
-    "新しい言語を学びたいです。",
-    "素晴らしい一日をお過ごしください！"
+    "美しい",
+    "革新"
   ]
 };
-
-interface HistoryItem {
-  id: string;
-  sourceText: string;
-  translatedText: string;
-  sourceLang: string;
-  targetLang: string;
-  timestamp: string;
-}
 
 interface Toast {
   id: string;
@@ -100,6 +97,19 @@ interface Toast {
 }
 
 export default function App() {
+  // Navigation & User Auth view mode
+  const [currentUser, setCurrentUser] = useState<User | null>(() => {
+    try {
+      const saved = localStorage.getItem('lingua_user');
+      return saved ? JSON.parse(saved) : null;
+    } catch (e) {
+      return null;
+    }
+  });
+
+  const [viewMode, setViewMode] = useState<'app' | 'login'>('app');
+
+  // Translator core state
   const [inputText, setInputText] = useState('');
   const [outputText, setOutputText] = useState('');
   const [sourceLang, setSourceLang] = useState('en');
@@ -107,51 +117,100 @@ export default function App() {
   const [isTranslating, setIsTranslating] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   
-  // Feedback states
+  // Lexicon features
+  const [synonyms, setSynonyms] = useState<SynonymAntonymItem[]>([]);
+  const [antonyms, setAntonyms] = useState<SynonymAntonymItem[]>([]);
+  const [partOfSpeech, setPartOfSpeech] = useState<string>('');
+  const [exampleSentences, setExampleSentences] = useState<ExampleSentence[]>([]);
+
+  // UI state
   const [copiedInput, setCopiedInput] = useState(false);
   const [copiedOutput, setCopiedOutput] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
-  
-  // Save/Load historical logs
+  const [showUserDropdown, setShowUserDropdown] = useState(false);
+  const [isDbConnected, setIsDbConnected] = useState(true);
+
+  // Test Firestore Connection on startup
   useEffect(() => {
+    testFirestoreConnection().then(connected => {
+      setIsDbConnected(connected);
+    });
+  }, []);
+
+  // Save/Load historical logs with Firestore Realtime Sync
+  useEffect(() => {
+    let unsubscribe: () => void = () => {};
+
+    // First load from local storage cache for instant UI rendering
     try {
-      const stored = localStorage.getItem('translation_history');
+      const storageKey = currentUser ? `translation_history_${currentUser.id}` : 'translation_history_guest';
+      const stored = localStorage.getItem(storageKey);
       if (stored) {
         setHistory(JSON.parse(stored));
       }
     } catch (e) {
-      console.error("Failed loading translation history", e);
+      console.error("Failed loading cached history", e);
     }
-  }, []);
 
-  const saveToHistory = (source: string, result: string, srcL: string, tgtL: string) => {
+    // Subscribe to Firebase Firestore database updates
+    unsubscribe = subscribeToTranslationHistory(currentUser?.id, (items) => {
+      if (items && items.length > 0) {
+        setHistory(items);
+        const storageKey = currentUser ? `translation_history_${currentUser.id}` : 'translation_history_guest';
+        localStorage.setItem(storageKey, JSON.stringify(items));
+      }
+    });
+
+    return () => {
+      if (unsubscribe) unsubscribe();
+    };
+  }, [currentUser]);
+
+  const saveToHistory = async (
+    source: string, 
+    result: string, 
+    srcL: string, 
+    tgtL: string,
+    syns?: SynonymAntonymItem[],
+    ants?: SynonymAntonymItem[],
+    pos?: string
+  ) => {
     if (!source.trim() || !result.trim()) return;
     try {
       const newItem: HistoryItem = {
         id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()),
+        userId: currentUser?.id || 'guest',
         sourceText: source.trim(),
         translatedText: result.trim(),
         sourceLang: srcL,
         targetLang: tgtL,
+        synonyms: syns,
+        antonyms: ants,
+        partOfSpeech: pos,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       };
       
-      const updated = [newItem, ...history.filter(item => item.sourceText !== source.trim()).slice(0, 4)];
+      const storageKey = currentUser ? `translation_history_${currentUser.id}` : 'translation_history_guest';
+      const updated = [newItem, ...history.filter(item => item.sourceText !== source.trim()).slice(0, 7)];
       setHistory(updated);
-      localStorage.setItem('translation_history', JSON.stringify(updated));
+      localStorage.setItem(storageKey, JSON.stringify(updated));
+
+      // Save into Firebase Firestore database
+      await saveTranslationToFirestore(newItem);
     } catch (e) {
-      console.error(e);
+      console.error("Failed to save translation to database", e);
     }
   };
 
-  const clearHistory = () => {
+  const clearHistory = async () => {
     setHistory([]);
-    localStorage.removeItem('translation_history');
-    showToast('Translation history cleared', 'info');
+    const storageKey = currentUser ? `translation_history_${currentUser.id}` : 'translation_history_guest';
+    localStorage.removeItem(storageKey);
+    await clearUserHistoryInFirestore(currentUser?.id);
+    showToast('Translation history cleared from Firebase database', 'info');
   };
 
-  // Toast notifier helper
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'success') => {
     const id = String(Date.now() + Math.random());
     setToasts(prev => [...prev, { id, type, message }]);
@@ -160,7 +219,20 @@ export default function App() {
     }, 4000);
   };
 
-  // Modern copy handler utilizing Async Clipboard API
+  const handleLoginSuccess = (user: User) => {
+    setCurrentUser(user);
+    localStorage.setItem('lingua_user', JSON.stringify(user));
+    setViewMode('app');
+  };
+
+  const handleLogout = () => {
+    setCurrentUser(null);
+    localStorage.removeItem('lingua_user');
+    setShowUserDropdown(false);
+    showToast('Logged out successfully', 'info');
+  };
+
+  // Copy handler
   const handleCopy = async (text: string, isOutput: boolean) => {
     if (!text.trim()) {
       showToast('Nothing to copy', 'info');
@@ -181,7 +253,7 @@ export default function App() {
     }
   };
 
-  // Text-to-speech audio reader with native cancellation
+  // Text-to-speech audio reader
   const handleSpeak = (text: string, langCode: string) => {
     if (!text.trim()) {
       showToast('No translation to read aloud', 'info');
@@ -194,7 +266,6 @@ export default function App() {
     }
 
     try {
-      // Toggle off if already speaking to act as a play/stop tap
       if (window.speechSynthesis.speaking) {
         window.speechSynthesis.cancel();
         setIsSpeaking(false);
@@ -221,75 +292,94 @@ export default function App() {
     }
   };
 
-  // Swap translation languages safely
+  // Swap translation languages
   const handleSwap = () => {
     setSourceLang(targetLang);
     setTargetLang(sourceLang);
     setInputText(outputText);
     setOutputText(inputText);
+    setSynonyms([]);
+    setAntonyms([]);
+    setPartOfSpeech('');
+    setExampleSentences([]);
     showToast('Languages swapped!', 'success');
   };
 
-  // Core API call using MyMemory public endpoint
+  // Core API call using Express backend + Gemini 3.6 Flash
   const handleTranslate = useCallback(async (textToTranslate: string = inputText) => {
     const trimmed = textToTranslate.trim();
     if (!trimmed) {
-      showToast('Please type some text to translate first.', 'info');
+      showToast('Please type a word or phrase to translate.', 'info');
       return;
     }
 
     setIsTranslating(true);
-    
-    // Build query safely
-    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(trimmed)}&langpair=${sourceLang}|${targetLang}`;
 
     try {
-      const response = await fetch(url);
+      const response = await fetch('/api/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: trimmed,
+          sourceLang,
+          targetLang,
+        }),
+      });
+
       if (!response.ok) {
-        throw new Error('Network request failed');
+        throw new Error(`HTTP error! Status: ${response.status}`);
       }
-      
-      const data = await response.json();
-      
-      if (data.responseData && data.responseData.translatedText) {
-        setOutputText(data.responseData.translatedText);
-        saveToHistory(trimmed, data.responseData.translatedText, sourceLang, targetLang);
-      } else {
-        // Fallback for custom servers or limits
-        showToast('API response could not be parsed.', 'error');
-      }
+
+      const data: TranslationResponse = await response.json();
+
+      setOutputText(data.translatedText || '');
+      setPartOfSpeech(data.partOfSpeech || '');
+      setSynonyms(data.synonyms || []);
+      setAntonyms(data.antonyms || []);
+      setExampleSentences(data.exampleSentences || []);
+
+      saveToHistory(
+        trimmed,
+        data.translatedText || '',
+        sourceLang,
+        targetLang,
+        data.synonyms,
+        data.antonyms,
+        data.partOfSpeech
+      );
     } catch (err) {
-      console.error(err);
-      showToast('Translation request failed. Please check connection.', 'error');
+      console.error('Translation error:', err);
+      showToast('Translation request failed. Please try again.', 'error');
     } finally {
       setIsTranslating(false);
     }
-  }, [inputText, sourceLang, targetLang, history]);
+  }, [inputText, sourceLang, targetLang, currentUser]);
 
-  // Translate automatically on typing pause (optional) or quick button
   const handleClear = () => {
     setInputText('');
     setOutputText('');
+    setSynonyms([]);
+    setAntonyms([]);
+    setPartOfSpeech('');
+    setExampleSentences([]);
     showToast('Text cleared', 'info');
   };
 
-  // Set preset prompt clicker
-  const fillQuickPhrase = (phrase: string) => {
+  const fillPhrase = (phrase: string) => {
     setInputText(phrase);
-    // Instant translation of the phrase
-    setIsTranslating(true);
-    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(phrase)}&langpair=${sourceLang}|${targetLang}`;
-    fetch(url)
-      .then(res => res.json())
-      .then(data => {
-        if (data.responseData?.translatedText) {
-          setOutputText(data.responseData.translatedText);
-          saveToHistory(phrase, data.responseData.translatedText, sourceLang, targetLang);
-        }
-      })
-      .catch(() => showToast('Error translating sample phrase', 'error'))
-      .finally(() => setIsTranslating(false));
+    handleTranslate(phrase);
   };
+
+  // If viewMode === 'login', render the dedicated Login Page component
+  if (viewMode === 'login') {
+    return (
+      <LoginPage 
+        onLogin={handleLoginSuccess}
+        onSkipAsGuest={() => setViewMode('app')}
+        showToast={showToast}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-indigo-600 via-purple-600 to-rose-500 flex flex-col font-sans text-gray-100 pb-12">
@@ -328,35 +418,90 @@ export default function App() {
         </AnimatePresence>
       </div>
 
-      {/* Navigation Bar matching Design HTML premium workspace theme */}
-      <nav className="h-16 shrink-0 flex items-center justify-between px-6 sm:px-8 bg-white/10 backdrop-blur-md border-b border-white/20 select-none mb-6">
-        <div className="flex items-center gap-3">
+      {/* Navigation Bar matching Workspace Theme */}
+      <nav className="h-16 shrink-0 flex items-center justify-between px-6 sm:px-8 bg-white/10 backdrop-blur-md border-b border-white/20 select-none mb-6 relative z-40">
+        <div className="flex items-center gap-3 cursor-pointer" onClick={() => setViewMode('app')}>
           <div className="w-8 h-8 bg-white rounded-lg flex items-center justify-center shadow-lg">
             <span className="text-indigo-600 font-bold text-xl">L</span>
           </div>
           <span className="text-white font-semibold text-lg tracking-tight font-display">LINGUA.AI</span>
         </div>
-        <div className="flex items-center gap-6 text-white/90 text-sm font-medium">
-          <div className="flex items-center gap-2 px-3 py-1 bg-white/10 backdrop-blur-sm rounded-full border border-white/20">
+        
+        <div className="flex items-center gap-4 text-white/90 text-sm font-medium">
+          <div className="hidden sm:flex items-center gap-2 px-3 py-1 bg-white/10 backdrop-blur-sm rounded-full border border-white/20">
             <span className="flex h-2 w-2 relative">
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
               <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400"></span>
             </span>
             <span className="text-[10px] font-mono font-bold tracking-wider text-emerald-100">SYSTEMS ACTIVE</span>
           </div>
+
+          {/* User Account State */}
+          {currentUser ? (
+            <div className="relative">
+              <button
+                onClick={() => setShowUserDropdown(!showUserDropdown)}
+                className="flex items-center gap-2.5 px-3 py-1.5 bg-white/15 hover:bg-white/25 rounded-full border border-white/20 transition-all cursor-pointer"
+              >
+                {currentUser.avatarUrl ? (
+                  <img src={currentUser.avatarUrl} alt={currentUser.name} className="w-6 h-6 rounded-full object-cover bg-white" />
+                ) : (
+                  <div className="w-6 h-6 rounded-full bg-indigo-500 flex items-center justify-center text-white text-xs font-bold">
+                    {currentUser.name.charAt(0)}
+                  </div>
+                )}
+                <span className="text-xs font-bold text-white max-w-[100px] truncate">{currentUser.name}</span>
+              </button>
+
+              {/* User Dropdown Menu */}
+              {showUserDropdown && (
+                <div className="absolute right-0 mt-2 w-56 bg-white rounded-2xl shadow-2xl border border-slate-100 py-2 text-slate-800 z-50 animate-in fade-in zoom-in-95">
+                  <div className="px-4 py-2 border-b border-slate-100">
+                    <p className="text-xs font-bold text-slate-800">{currentUser.name}</p>
+                    <p className="text-[11px] text-slate-400 truncate">{currentUser.email}</p>
+                  </div>
+                  <button
+                    onClick={() => {
+                      setShowUserDropdown(false);
+                      showToast(`Personalized workspace active for ${currentUser.name}`, 'info');
+                    }}
+                    className="w-full text-left px-4 py-2 text-xs font-semibold hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                  >
+                    <UserIcon size={14} className="text-indigo-600" />
+                    <span>My Profile</span>
+                  </button>
+                  <button
+                    onClick={handleLogout}
+                    className="w-full text-left px-4 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-50 flex items-center gap-2 cursor-pointer border-t border-slate-100 mt-1"
+                  >
+                    <LogOut size={14} />
+                    <span>Sign Out</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <button
+              onClick={() => setViewMode('login')}
+              className="flex items-center gap-2 px-4 py-1.5 bg-white text-indigo-700 hover:bg-indigo-50 rounded-full font-bold text-xs shadow-md transition-all cursor-pointer"
+            >
+              <LogIn size={14} />
+              <span>Sign In</span>
+            </button>
+          )}
         </div>
       </nav>
 
       {/* Main Core Form Card Container */}
-      <main className="flex-grow max-w-5xl w-full mx-auto px-4 sm:px-8 flex flex-col gap-8">
+      <main className="flex-grow max-w-5xl w-full mx-auto px-4 sm:px-8 flex flex-col gap-6">
         
         {/* Header Title */}
         <div className="text-center">
           <h1 className="text-3xl sm:text-5xl font-bold text-white mb-2 font-display tracking-tight">
-            Break the Language Barrier
+            Universal Translator & Lexicon
           </h1>
           <p className="text-indigo-100/90 text-sm sm:text-base font-medium opacity-80 max-w-xl mx-auto">
-            Real-time contextual translation powered by deep learning.
+            Translates words and sentences with synonyms, antonyms, and context examples.
           </p>
         </div>
 
@@ -402,7 +547,7 @@ export default function App() {
                 {inputText.length > 0 && (
                   <button 
                     onClick={handleClear}
-                    className="p-1.5 hover:bg-slate-200/60 rounded-lg text-slate-400 hover:text-rose-500 transition-colors"
+                    className="p-1.5 hover:bg-slate-200/60 rounded-lg text-slate-400 hover:text-rose-500 transition-colors cursor-pointer"
                     title="Clear Text"
                   >
                     <Trash2 size={15} />
@@ -411,7 +556,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => handleCopy(inputText, false)}
-                  className="p-1.5 hover:bg-slate-200/60 rounded-lg text-slate-400 hover:text-indigo-600 transition-colors flex items-center gap-1"
+                  className="p-1.5 hover:bg-slate-200/60 rounded-lg text-slate-400 hover:text-indigo-600 transition-colors flex items-center gap-1 cursor-pointer"
                   title="Copy Input Text"
                 >
                   {copiedInput ? <Check size={15} className="text-emerald-500" /> : <Copy size={15} />}
@@ -421,8 +566,8 @@ export default function App() {
 
             <div className="flex-1 p-6 sm:p-8 min-h-[160px] flex flex-col">
               <textarea
-                className="w-full h-44 bg-transparent text-slate-800 placeholder-slate-400 text-xl sm:text-2xl font-medium outline-none resize-none leading-relaxed py-2 flex-grow"
-                placeholder="What would you like to translate today? Enter text here..."
+                className="w-full h-40 bg-transparent text-slate-800 placeholder-slate-400 text-xl sm:text-2xl font-medium outline-none resize-none leading-relaxed py-2 flex-grow"
+                placeholder="Enter a word or sentence..."
                 value={inputText}
                 maxLength={2000}
                 onChange={(e) => setInputText(e.target.value)}
@@ -460,13 +605,18 @@ export default function App() {
                   </select>
                   <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[9px] text-indigo-500 pointer-events-none">▼</span>
                 </div>
+                {partOfSpeech && (
+                  <span className="ml-2 text-[11px] font-bold uppercase tracking-wide px-2.5 py-0.5 bg-indigo-100 text-indigo-700 rounded-full">
+                    {partOfSpeech}
+                  </span>
+                )}
               </div>
               
               <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={() => handleSpeak(outputText, targetLang)}
-                  className={`p-1.5 rounded-lg transition-all ${
+                  className={`p-1.5 rounded-lg transition-all cursor-pointer ${
                     isSpeaking 
                       ? 'bg-rose-500/10 text-rose-500 animate-pulse' 
                       : 'hover:bg-slate-100 text-slate-400 hover:text-indigo-600'
@@ -478,7 +628,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => handleCopy(outputText, true)}
-                  className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-400 hover:text-indigo-600 transition-colors"
+                  className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-400 hover:text-indigo-600 transition-colors cursor-pointer"
                   title="Copy Translation Result"
                 >
                   {copiedOutput ? <Check size={16} className="text-emerald-500" /> : <Copy size={16} />}
@@ -497,19 +647,19 @@ export default function App() {
                     className="absolute inset-0 bg-white/80 backdrop-blur-xs rounded-3xl flex flex-col items-center justify-center gap-3 z-20"
                   >
                     <div className="w-8 h-8 rounded-full border-2 border-indigo-600/30 border-t-indigo-500 animate-spin" />
-                    <span className="text-xs text-indigo-600 font-bold tracking-wide">Syncing translation...</span>
+                    <span className="text-xs text-indigo-600 font-bold tracking-wide">Syncing lexicon & translation...</span>
                   </motion.div>
                 )}
               </AnimatePresence>
 
-              <div className={`text-xl sm:text-2xl leading-relaxed h-full overflow-y-auto pr-1 select-text h-44 flex-grow font-medium ${
+              <div className={`text-xl sm:text-2xl leading-relaxed h-full overflow-y-auto pr-1 select-text h-40 flex-grow font-medium ${
                 outputText ? 'text-indigo-900' : 'text-slate-400 italic font-normal'
               }`}>
                 {outputText || "The translation result will appear here dynamically..."}
               </div>
             </div>
 
-            <div className="h-16 bg-slate-50 border-t border-slate-100 px-6 flex items-center justify-between shrink-0 font-mono select-none">
+            <div className="h-12 bg-slate-50 border-t border-slate-100 px-6 flex items-center justify-between shrink-0 font-mono select-none">
               <span className="flex items-center gap-1.5 text-xs text-slate-400 font-medium">
                 <Sparkles size={13} className="text-indigo-500 animate-pulse" /> Ready
               </span>
@@ -521,7 +671,7 @@ export default function App() {
 
         </div>
 
-        {/* Translation Submit Button with fancy animations */}
+        {/* Translation Submit Button */}
         <div className="flex flex-col sm:flex-row gap-3 items-stretch">
           <motion.button
             whileHover={{ scale: 1.01 }}
@@ -537,18 +687,133 @@ export default function App() {
             {isTranslating ? (
               <>
                 <div className="w-5 h-5 rounded-full border-2 border-white/20 border-t-white animate-spin" />
-                <span>Translating...</span>
+                <span>Processing...</span>
               </>
             ) : (
               <>
                 <Globe size={18} className="animate-spin-slow" />
-                <span>Translate text</span>
+                <span>Translate & Get Synonyms</span>
               </>
             )}
           </motion.button>
         </div>
 
-        {/* Try Out Preset Chips matching recent list style (vibrant design) */}
+        {/* Synonyms & Antonyms Cards Section */}
+        {(synonyms.length > 0 || antonyms.length > 0) && (
+          <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            
+            {/* Synonyms Card */}
+            {synonyms.length > 0 && (
+              <motion.div 
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="bg-white/95 backdrop-blur-md rounded-3xl p-6 shadow-xl border border-white/20 flex flex-col gap-3"
+              >
+                <div className="flex items-center justify-between border-b border-emerald-100 pb-3">
+                  <div className="flex items-center gap-2">
+                    <div className="p-2 bg-emerald-100 text-emerald-700 rounded-xl">
+                      <Tag size={16} />
+                    </div>
+                    <div>
+                      <h3 className="font-bold text-slate-800 text-sm sm:text-base">Synonyms (Similar Words)</h3>
+                      <p className="text-[11px] text-slate-500">Words with similar meanings</p>
+                    </div>
+                  </div>
+                  <span className="text-xs font-mono font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full">
+                    {synonyms.length} items
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {synonyms.map((item, idx) => (
+                    <motion.button
+                      key={idx}
+                      whileHover={{ scale: 1.03 }}
+                      whileTap={{ scale: 0.97 }}
+                      onClick={() => fillPhrase(item.word)}
+                      className="group flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200/80 rounded-xl text-xs font-medium transition-all cursor-pointer shadow-2xs"
+                      title={`Click to lookup: "${item.word}"`}
+                    >
+                      <span className="font-bold">{item.word}</span>
+                      <span className="text-emerald-600 font-normal opacity-85">({item.translation})</span>
+                    </motion.button>
+                  ))}
+                </div>
+              </motion.div>
+            )}
+
+            {/* Antonyms Card */}
+            {antonyms.length > 0 && (
+              <motion.div 
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="bg-white/95 backdrop-blur-md rounded-3xl p-6 shadow-xl border border-white/20 flex flex-col gap-3"
+              >
+                <div className="flex items-center justify-between border-b border-rose-100 pb-3">
+                  <div className="flex items-center gap-2">
+                    <div className="p-2 bg-rose-100 text-rose-700 rounded-xl">
+                      <Repeat size={16} />
+                    </div>
+                    <div>
+                      <h3 className="font-bold text-slate-800 text-sm sm:text-base">Antonyms (Opposites)</h3>
+                      <p className="text-[11px] text-slate-500">Words with opposite meanings</p>
+                    </div>
+                  </div>
+                  <span className="text-xs font-mono font-bold text-rose-700 bg-rose-50 px-2.5 py-1 rounded-full">
+                    {antonyms.length} items
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {antonyms.map((item, idx) => (
+                    <motion.button
+                      key={idx}
+                      whileHover={{ scale: 1.03 }}
+                      whileTap={{ scale: 0.97 }}
+                      onClick={() => fillPhrase(item.word)}
+                      className="group flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-900 border border-rose-200/80 rounded-xl text-xs font-medium transition-all cursor-pointer shadow-2xs"
+                      title={`Click to lookup: "${item.word}"`}
+                    >
+                      <span className="font-bold">{item.word}</span>
+                      <span className="text-rose-600 font-normal opacity-85">({item.translation})</span>
+                    </motion.button>
+                  ))}
+                </div>
+              </motion.div>
+            )}
+
+          </section>
+        )}
+
+        {/* Example Sentences Section */}
+        {exampleSentences.length > 0 && (
+          <motion.section 
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            className="bg-white/95 backdrop-blur-md rounded-3xl p-6 shadow-xl border border-white/20 flex flex-col gap-3"
+          >
+            <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
+              <div className="p-2 bg-indigo-100 text-indigo-700 rounded-xl">
+                <BookMarked size={16} />
+              </div>
+              <div>
+                <h3 className="font-bold text-slate-800 text-sm sm:text-base">Example Context Sentences</h3>
+                <p className="text-[11px] text-slate-500">How to use this word in conversation</p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+              {exampleSentences.map((example, idx) => (
+                <div key={idx} className="p-4 bg-slate-50 rounded-2xl border border-slate-100 flex flex-col gap-1.5">
+                  <p className="text-xs sm:text-sm font-semibold text-slate-800">"{example.source}"</p>
+                  <p className="text-xs text-indigo-700 font-medium italic">"{example.target}"</p>
+                </div>
+              ))}
+            </div>
+          </motion.section>
+        )}
+
+        {/* Try Out Preset Chips */}
         <section className="flex flex-col gap-3 bg-white/10 backdrop-blur-md border border-white/15 p-5 rounded-3xl">
           <h2 className="text-xs font-bold text-white uppercase tracking-wider font-mono flex items-center gap-2">
             <BookOpen size={13} className="text-indigo-200" /> Need inspiration? Try a preset
@@ -557,7 +822,7 @@ export default function App() {
             {(QUICK_PHRASES[sourceLang] || QUICK_PHRASES['en']).map((phrase, idx) => (
               <button
                 key={idx}
-                onClick={() => fillQuickPhrase(phrase)}
+                onClick={() => fillPhrase(phrase)}
                 className="text-xs bg-white/10 hover:bg-white/20 text-white border border-white/10 px-3.5 py-2 rounded-xl transition-all text-left truncate max-w-full duration-250 cursor-pointer font-semibold shadow-xs"
               >
                 "{phrase}"
@@ -571,7 +836,8 @@ export default function App() {
           <section className="flex flex-col gap-3 bg-white/10 backdrop-blur-md border border-white/15 p-5 rounded-3xl">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-bold text-white uppercase tracking-wider font-mono flex items-center gap-2">
-                <History size={13} className="text-indigo-200" /> Recent Translation Logs
+                <History size={13} className="text-indigo-200" /> 
+                {currentUser ? `${currentUser.name}'s Translation Logs` : 'Recent Translation Logs'}
               </h2>
               <button
                 onClick={clearHistory}
@@ -595,11 +861,27 @@ export default function App() {
                         <span className="font-bold text-white">{srcLabel}</span>
                         <span>→</span>
                         <span className="font-bold text-indigo-100">{tgtLabel}</span>
+                        {hItem.partOfSpeech && (
+                          <span className="bg-white/20 text-white px-1.5 py-0.2 rounded text-[9px] font-sans font-medium">
+                            {hItem.partOfSpeech}
+                          </span>
+                        )}
                         <span className="opacity-55">•</span>
                         <span>{hItem.timestamp}</span>
                       </div>
                       <p className="text-white font-semibold truncate leading-normal">{hItem.sourceText}</p>
                       <p className="text-indigo-100/85 truncate leading-normal mt-0.5">{hItem.translatedText}</p>
+                      
+                      {hItem.synonyms && hItem.synonyms.length > 0 && (
+                        <div className="flex gap-1 flex-wrap mt-2 pt-1 border-t border-white/10">
+                          <span className="text-[10px] text-emerald-300 font-medium">Synonyms:</span>
+                          {hItem.synonyms.slice(0, 3).map((s, idx) => (
+                            <span key={idx} className="text-[10px] text-white/80 bg-white/10 px-1.5 py-0.5 rounded">
+                              {s.word}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                     
                     <button
@@ -608,6 +890,9 @@ export default function App() {
                         setOutputText(hItem.translatedText);
                         setSourceLang(hItem.sourceLang);
                         setTargetLang(hItem.targetLang);
+                        setSynonyms(hItem.synonyms || []);
+                        setAntonyms(hItem.antonyms || []);
+                        setPartOfSpeech(hItem.partOfSpeech || '');
                         showToast('Restored translation from history', 'success');
                       }}
                       className="px-3 py-1 bg-white/20 hover:bg-white text-[10px] text-white hover:text-indigo-600 rounded-lg font-bold transition-all mt-1 cursor-pointer shadow-xs"
@@ -623,11 +908,12 @@ export default function App() {
 
       </main>
 
-      {/* Styled Footer Status Bar from Design HTML */}
+      {/* Styled Footer Status Bar */}
       <footer className="h-10 mt-12 px-6 sm:px-8 bg-black/20 flex items-center justify-between text-[10px] text-white/50 w-full shrink-0 select-none font-mono">
         <div className="flex gap-4">
           <span>Status: Connected</span>
-          <span>Engine: Neural v4.2</span>
+          <span>Engine: Neural Lexicon v4.2</span>
+          {currentUser && <span className="text-indigo-200">User: {currentUser.email}</span>}
         </div>
         <div>© {new Date().getFullYear()} Lingua Global Systems</div>
       </footer>
